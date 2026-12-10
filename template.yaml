@@ -1,0 +1,106 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: SiteGuard - serverless PPE compliance checker (S3 -> Lambda -> Rekognition -> DynamoDB -> API, SNS email alerts)
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally unique name for the photo bucket, e.g. siteguard-photos-yourname
+  RequiredPpe:
+    Type: String
+    Default: HEAD_COVER
+    Description: Comma-separated gear required on site (HEAD_COVER, FACE_COVER, HAND_COVER)
+  AlertEmail:
+    Type: String
+    Description: Email address that receives violation alerts (confirm the subscription email from AWS)
+  MinConfidence:
+    Type: Number
+    Default: 80
+    Description: Minimum confidence (%) for gear to count as worn
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    CodeUri: src/
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref ChecksTable
+
+Resources:
+  PhotoBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: siteguard-alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  ChecksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: photo_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: photo_id
+          KeyType: HASH
+
+  CheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: lambda_function.lambda_handler
+      MemorySize: 256
+      Timeout: 120
+      Environment:
+        Variables:
+          REQUIRED_PPE: !Ref RequiredPpe
+          MIN_CONFIDENCE: !Ref MinConfidence
+          TOPIC_ARN: !Ref AlertTopic
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref BucketName
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ChecksTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action: rekognition:DetectProtectiveEquipment
+              Resource: "*"
+      Events:
+        PhotoUploaded:
+          Type: S3
+          Properties:
+            Bucket: !Ref PhotoBucket
+            Events: s3:ObjectCreated:*
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: lambda_function.api_handler
+      MemorySize: 128
+      Timeout: 10
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ChecksTable
+      Events:
+        GetChecks:
+          Type: HttpApi
+          Properties:
+            Path: /checks
+            Method: GET
+
+Outputs:
+  ApiUrl:
+    Description: Compliance API endpoint
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/checks"
+  Bucket:
+    Description: Upload site photos here, one folder per site (e.g. plant-a/)
+    Value: !Ref PhotoBucket
